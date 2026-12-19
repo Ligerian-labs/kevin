@@ -12,9 +12,9 @@
 use std::borrow::Cow;
 use std::collections::HashSet;
 use std::hash::{BuildHasher, Hasher, RandomState};
-use std::sync::{Arc, OnceLock, RwLock};
+use std::sync::{Arc, OnceLock, RwLock, RwLockReadGuard, RwLockWriteGuard};
 
-use regex::Regex;
+use regex::{Regex, RegexSet};
 use serde_json::Value;
 
 /// Marker used for redacted spans of text: `[REDACTED:<kind>]`.
@@ -111,8 +111,111 @@ pub struct Redactor {
 #[derive(Debug)]
 struct Inner {
     patterns: Vec<Pattern>,
+    /// Single-pass pre-filter answering "does any pattern match at all?" so
+    /// the common case (no secret in the text) skips the per-pattern scans.
+    prefilter: Prefilter,
     hasher: RandomState,
     secrets: RwLock<SecretSet>,
+}
+
+/// The pre-filter strategy, chosen at construction from the pattern set.
+#[derive(Debug)]
+enum Prefilter {
+    /// Optimised split for the builtin pattern set. Inline flags (`(?i)`,
+    /// `(?s)`) make a combined `RegexSet` automaton disproportionately
+    /// expensive, so flag-less patterns share one `RegexSet`, flagged patterns
+    /// are matched individually (their solo cost is small), and the
+    /// `env_secret` pattern — whose nested quantifiers make even a solo
+    /// `is_match` cost ~1.7 µs — is gated behind a cheap keyword trigger
+    /// that is a superset of its matches (no false negatives).
+    Split {
+        /// Flag-less patterns in one automaton.
+        simple_set: RegexSet,
+        /// Flagged patterns checked one by one (`private_key`, `bearer`, `postgres`).
+        flagged: Vec<Regex>,
+        /// Cheap superset trigger for the `env_secret` pattern.
+        env_trigger: Regex,
+    },
+    /// Fallback for custom pattern sets: one `RegexSet` over every pattern.
+    Generic(RegexSet),
+}
+
+impl Prefilter {
+    /// Builds the pre-filter for `patterns`. Uses the split strategy when the
+    /// pattern kinds match the builtin set, the generic `RegexSet` otherwise.
+    fn new(patterns: &[Pattern]) -> Self {
+        const BUILTIN_KINDS: &[&str] = &[
+            "private_key",
+            "anthropic_key",
+            "openai_key",
+            "github_token",
+            "aws_key",
+            "slack_token",
+            "jwt",
+            "bearer",
+            "postgres_password",
+            "env_secret",
+        ];
+        let is_builtin = patterns.len() == BUILTIN_KINDS.len()
+            && patterns
+                .iter()
+                .zip(BUILTIN_KINDS)
+                .all(|(p, kind)| p.kind == *kind);
+        if !is_builtin {
+            let set = RegexSet::new(patterns.iter().map(|p| p.regex.as_str()))
+                .unwrap_or_else(|e| panic!("redaction pattern set: {e}"));
+            return Self::Generic(set);
+        }
+        // Split: flag-less patterns into one RegexSet, flagged patterns
+        // individually, env_secret behind a keyword trigger.
+        let mut simple = Vec::new();
+        let mut flagged = Vec::new();
+        for pattern in patterns {
+            if pattern.kind == "env_secret" {
+                continue; // handled by env_trigger below
+            }
+            if pattern.regex.as_str().starts_with("(?") {
+                flagged.push(pattern.regex.clone());
+            } else {
+                simple.push(pattern.regex.as_str());
+            }
+        }
+        let simple_set =
+            RegexSet::new(simple).unwrap_or_else(|e| panic!("redaction simple pattern set: {e}"));
+        // Superset trigger for env_secret: the pattern cannot match unless
+        // one of these keywords appears (case-insensitive) followed by optional
+        // word characters, optional whitespace, then `=` or `:`. Requiring the
+        // `=`/`:` avoids false positives on JSON fields like `"input_tokens":`
+        // (where a `"` separates the keyword from the `:`). False positives
+        // only cost extra work; there are no false negatives.
+        let env_trigger = Regex::new(
+            r"(?i)(?:_KEY|_TOKEN|_SECRET|PASSWORD|PASSWD|API_KEY|ACCESS_KEY)[A-Z0-9_]*\s*[=:]",
+        )
+        .unwrap_or_else(|e| panic!("redaction env trigger: {e}"));
+        Self::Split {
+            simple_set,
+            flagged,
+            env_trigger,
+        }
+    }
+
+    /// Whether any pattern could match `text`. Never returns false when a
+    /// pattern would match (no false negatives); may return true when none
+    /// would (false positives only cost extra work).
+    fn is_match(&self, text: &str) -> bool {
+        match self {
+            Self::Split {
+                simple_set,
+                flagged,
+                env_trigger,
+            } => {
+                simple_set.is_match(text)
+                    || flagged.iter().any(|re| re.is_match(text))
+                    || env_trigger.is_match(text)
+            }
+            Self::Generic(set) => set.is_match(text),
+        }
+    }
 }
 
 #[derive(Debug, Default)]
@@ -133,9 +236,11 @@ impl Redactor {
     /// A redactor with the given patterns (see [`builtin_patterns`]).
     #[must_use]
     pub fn new(patterns: Vec<Pattern>) -> Self {
+        let prefilter = Prefilter::new(&patterns);
         Self {
             inner: Arc::new(Inner {
                 patterns,
+                prefilter,
                 hasher: RandomState::new(),
                 secrets: RwLock::new(SecretSet::default()),
             }),
@@ -157,7 +262,7 @@ impl Redactor {
             return;
         }
         let hash = self.hash(secret.as_bytes());
-        let mut set = self.secrets();
+        let mut set = self.secrets_write();
         set.hashes.insert((secret.len(), hash));
         if !set.lengths.contains(&secret.len()) {
             set.lengths.push(secret.len());
@@ -168,9 +273,20 @@ impl Redactor {
     /// Redacts `text`. Returns `Cow::Borrowed` when nothing matched.
     pub fn redact_str<'a>(&self, text: &'a str) -> Cow<'a, str> {
         let mut out = Cow::Borrowed(text);
-        for pattern in &self.inner.patterns {
-            if let Some(replaced) = apply_pattern(pattern, &out) {
-                out = Cow::Owned(replaced);
+        // Fast path: the pre-filter answers "does any pattern match at all?"
+        // in a single cheap pass. When nothing matches (the common case for
+        // transcript lines, log fields and event payloads) we skip the
+        // per-pattern scans entirely. This is exact: the pre-filter never
+        // returns false when a pattern would match (no false negatives), and
+        // apply_pattern only rewrites matched spans into markers that no
+        // pattern re-matches (guarded by the MARKER_PREFIX check), so a
+        // no-match pre-filter result implies the sequential pass would also
+        // change nothing.
+        if self.inner.prefilter.is_match(text) {
+            for pattern in &self.inner.patterns {
+                if let Some(replaced) = apply_pattern(pattern, &out) {
+                    out = Cow::Owned(replaced);
+                }
             }
         }
         if let Some(replaced) = self.apply_secrets(&out) {
@@ -213,7 +329,7 @@ impl Redactor {
     }
 
     fn apply_secrets(&self, text: &str) -> Option<String> {
-        let set = self.secrets();
+        let set = self.secrets_read();
         if set.hashes.is_empty() {
             return None;
         }
@@ -259,7 +375,14 @@ impl Redactor {
         h.finish()
     }
 
-    fn secrets(&self) -> std::sync::RwLockWriteGuard<'_, SecretSet> {
+    fn secrets_read(&self) -> RwLockReadGuard<'_, SecretSet> {
+        self.inner
+            .secrets
+            .read()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+    }
+
+    fn secrets_write(&self) -> RwLockWriteGuard<'_, SecretSet> {
         self.inner
             .secrets
             .write()
@@ -379,5 +502,212 @@ mod tests {
         assert!(t.starts_with("héllo"));
         assert!(t.ends_with("…[truncated 7 bytes]"), "{t}");
         assert_eq!(truncate("short", 10), "short");
+    }
+
+    // ------------------------------------------------------------------
+    // Prefilter equivalence: the fast path must produce byte-identical
+    // output to the unconditional per-pattern pass.
+    // ------------------------------------------------------------------
+
+    /// Reference implementation: apply every pattern unconditionally, no
+    /// prefilter. This is the pre-optimization behavior of `redact_str`.
+    fn reference_redact_str<'a>(patterns: &[Pattern], text: &'a str) -> Cow<'a, str> {
+        let mut out = Cow::Borrowed(text);
+        for pattern in patterns {
+            if let Some(replaced) = apply_pattern(pattern, &out) {
+                out = Cow::Owned(replaced);
+            }
+        }
+        out
+    }
+
+    /// Every input the redaction corpus and unit tests care about, plus
+    /// edge cases that specifically exercise the prefilter boundaries.
+    fn equivalence_corpus() -> Vec<String> {
+        let mut cases: Vec<String> = vec![
+            // Clean text — prefilter must return false.
+            String::new(),
+            "hello world".into(),
+            "plain message with run_id 01910000-0000-7000-8000-0000000000aa".into(),
+            // JSONL transcript lines — the hot path. These contain
+            // `input_tokens`/`output_tokens` which must NOT trigger the
+            // env_secret prefilter (the `"` before `:` blocks the trigger).
+            r#"{"type":"assistant","usage":{"input_tokens":1200,"output_tokens":45,"cache_read_input_tokens":8000}}"#.into(),
+            r#"{"key": "value", "my_api_key": "not-a-secret", "token_count": 3}"#.into(),
+            // Every builtin secret kind.
+            "key sk-ant-api03-abcdefghijklmnop done".into(),
+            "sk-proj-AbCdEfGhIjKlMnOp1234".into(),
+            "sk-1234567890abcdefghijklmnop".into(),
+            "token ghp_ABCDEFGHIJKLMNOPQRSTUVWXYZ0123456789 pushed".into(),
+            "github_pat_11ABCDEFG0123456789_abcdefghijklmnopqrstuvwxyz".into(),
+            "AWS_ACCESS_KEY_ID=AKIAIOSFODNN7EXAMPLE".into(),
+            "ASIAIOSFODNN7EXAMPLE".into(),
+            "slack xoxb-NOTREAL-NOTREAL-NOTREALTOKEN".into(),
+            "Authorization: Bearer eyJhbGciOiJIUzI1NiJ9.eyJzdWIiOiIxIn0.abcDEFghiJKLmno".into(),
+            "Authorization: Bearer d2hhdGV2ZXItdG9rZW4tdmFsdWU=".into(),
+            "bearer abcdefgh.ijkl-MNOP".into(),
+            "BEARER abcdefghijklmnop".into(),
+            "postgres://kevin:s3cr3t@localhost:5433/kevin".into(),
+            "postgresql://user:p%40ss@db.internal/app".into(),
+            "POSTGRES://user:pass@host/db".into(),
+            "MY_SERVICE_TOKEN=abcd1234efgh".into(),
+            "DB_PASSWORD: hunter2hunter2".into(),
+            "password=hunter2".into(),
+            "API_KEY = \"secretvalue\"".into(),
+            "X_ACCESS_KEY: mysecretvalue".into(),
+            "-----BEGIN RSA PRIVATE KEY-----\nMIIEowIBAAKCAQEA\n-----END RSA PRIVATE KEY-----".into(),
+            // Near-misses — must NOT be redacted.
+            "task sk-8 failed".into(),
+            "the bearer of bad news".into(),
+            "KEY_COUNT=3".into(),
+            "postgres://localhost/kevin".into(),
+            "my_tokenizer is fast".into(),
+            // Multiple secrets in one line.
+            "sk-ant-api03-abcdefghijklmnop and ghp_ABCDEFGHIJKLMNOPQRSTUVWXYZ0123456789".into(),
+            "postgres://u:p@h/db Bearer tokentoken1234".into(),
+            // Secrets inside JSON strings.
+            r#"{"command":"export API_KEY=sk-abcdefghijklmnop && run"}"#.into(),
+            // Unicode and multi-byte.
+            "héllo wörld sk-ant-api03-abcdefghijklmnop".into(),
+            // Already-redacted markers must not be re-redacted.
+            "[REDACTED:anthropic_key]".into(),
+            "prefix [REDACTED:bearer] suffix".into(),
+        ];
+        // Long clean line (~4 KiB) — exercises the prefilter on larger input.
+        cases.push(format!(
+            "{{\"type\":\"assistant\",\"text\":\"{}\"}}",
+            "lorem ipsum dolor sit amet ".repeat(100)
+        ));
+        cases
+    }
+
+    #[test]
+    fn prefilter_matches_reference_on_corpus() {
+        let patterns = builtin_patterns();
+        let redactor = Redactor::new(patterns.clone());
+        for input in equivalence_corpus() {
+            let expected = reference_redact_str(&patterns, &input);
+            let actual = redactor.redact_str(&input);
+            assert_eq!(
+                actual, expected,
+                "prefilter changed the output for input: {input:?}"
+            );
+        }
+    }
+
+    #[test]
+    fn prefilter_never_rejects_a_matching_input() {
+        // For every corpus input where the reference implementation changes
+        // the text, the prefilter must return true (no false negatives).
+        let patterns = builtin_patterns();
+        let redactor = Redactor::new(patterns.clone());
+        for input in equivalence_corpus() {
+            let reference = reference_redact_str(&patterns, &input);
+            if matches!(reference, Cow::Owned(_)) {
+                assert!(
+                    redactor.inner.prefilter.is_match(&input),
+                    "prefilter false negative on: {input:?}"
+                );
+            }
+        }
+    }
+
+    #[test]
+    fn env_trigger_is_a_superset_of_env_secret_matches() {
+        // The env_trigger gates the expensive env_secret pattern. It must
+        // return true whenever env_secret would match (no false negatives).
+        let env_secret = builtin_patterns()
+            .into_iter()
+            .find(|p| p.kind == "env_secret")
+            .expect("env_secret pattern exists");
+        let trigger = Regex::new(
+            r"(?i)(?:_KEY|_TOKEN|_SECRET|PASSWORD|PASSWD|API_KEY|ACCESS_KEY)[A-Z0-9_]*\s*[=:]",
+        )
+        .unwrap();
+        let positive_cases = [
+            "MY_SERVICE_TOKEN=abcd1234efgh",
+            "DB_PASSWORD: hunter2hunter2",
+            "password=hunter2",
+            "API_KEY = \"secretvalue\"",
+            "X_ACCESS_KEY: mysecretvalue",
+            "my_api_key=valu",
+            "SECRET_TOKEN='abcdef'",
+            "passwd:12345678",
+        ];
+        for input in positive_cases {
+            assert!(
+                env_secret.regex.is_match(input),
+                "test case should match env_secret: {input:?}"
+            );
+            assert!(
+                trigger.is_match(input),
+                "env_trigger false negative on: {input:?}"
+            );
+        }
+        // JSON field names like `"input_tokens":` must NOT trigger (the `"`
+        // before `:` blocks the trigger), keeping the common path fast.
+        let json_negative_cases = [
+            r#"{"input_tokens": 1200}"#,
+            r#"{"output_tokens": 45}"#,
+            r#"{"my_api_key": "not-a-secret"}"#,
+            r#"{"token_count": 3}"#,
+        ];
+        for input in json_negative_cases {
+            assert!(
+                !trigger.is_match(input),
+                "env_trigger false positive on JSON field: {input:?}"
+            );
+        }
+    }
+
+    #[test]
+    fn generic_prefilter_for_custom_patterns() {
+        // A custom pattern set (not the builtin kinds) must use the Generic
+        // RegexSet fallback and still redact correctly.
+        let custom = vec![
+            Pattern {
+                kind: "custom_token",
+                regex: Regex::new(r"CUSTOM-[A-Z0-9]{16}").unwrap(),
+                group: 0,
+            },
+            Pattern {
+                kind: "custom_key",
+                regex: Regex::new(r"(?i)mykey-[a-z0-9]{8,}").unwrap(),
+                group: 0,
+            },
+        ];
+        let redactor = Redactor::new(custom.clone());
+        assert!(matches!(redactor.inner.prefilter, Prefilter::Generic(_)));
+        assert_eq!(
+            redactor.redact_str("token CUSTOM-ABCDEFGHIJKLMNOP here"),
+            "token [REDACTED:custom_token] here"
+        );
+        assert_eq!(
+            redactor.redact_str("key MYKEY-abcdefgh here"),
+            "key [REDACTED:custom_key] here"
+        );
+        assert_eq!(redactor.redact_str("clean text"), "clean text");
+        // Equivalence with the reference on custom patterns too.
+        for input in [
+            "token CUSTOM-ABCDEFGHIJKLMNOP here",
+            "key MYKEY-abcdefgh here",
+            "clean text",
+            "CUSTOM-ABCDEFGHIJKLMNOP",
+        ] {
+            assert_eq!(
+                redactor.redact_str(input),
+                reference_redact_str(&custom, input),
+                "custom pattern mismatch on: {input:?}"
+            );
+        }
+    }
+
+    #[test]
+    fn prefilter_handles_empty_pattern_set() {
+        let redactor = Redactor::new(Vec::new());
+        assert_eq!(
+            redactor.redact_str("anything sk-ant-api03-abcdefgh"),
+            "anything sk-ant-api03-abcdefgh"
+        );
     }
 }
